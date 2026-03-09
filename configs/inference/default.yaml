@@ -1,0 +1,13 @@
+# Inference / decoding config
+max_new_tokens: 2048
+max_repair_loops: 2
+entropy_threshold: 2.0
+margin_threshold: 1.0
+trigger_head_threshold: 0.5
+temperature: 0.6
+top_p: 0.95
+top_k: 0
+repetition_penalty: 1.0
+mode: "adaptive"           # "direct", "cot", "always_debate", "adaptive"
+min_draft_tokens: 10
+uncertainty_window: 5

@@ -1,0 +1,45 @@
+# UPDR DPO with Qwen3-8B (after SFT)
+run_name: "updr_qwen3_dpo"
+
+model:
+  name_or_path: "outputs/updr_qwen3_sft/best"
+  use_trigger_head: false
+  use_action_head: false
+  torch_dtype: "bfloat16"
+
+data:
+  data_dir: "data"
+  train_path: "data/processed/preference_pairs.jsonl"
+  max_length: 2048
+  num_workers: 4
+
+train:
+  output_dir: "outputs/updr_qwen3_dpo"
+  num_epochs: 1
+  per_device_batch_size: 1
+  gradient_accumulation_steps: 16
+  learning_rate: 5.0e-6
+  min_lr: 1.0e-7
+  weight_decay: 0.01
+  max_grad_norm: 1.0
+  warmup_ratio: 0.1
+  mixed_precision: "bf16"
+  gradient_checkpointing: true
+  seed: 42
+  dpo_beta: 0.1
+  dpo_label_smoothing: 0.0
+  reference_model_path: "outputs/updr_qwen3_sft/best"
+  use_lora: true
+  use_wandb: false
+  run_name: "updr_qwen3_dpo"
+
+lora:
+  r: 16
+  lora_alpha: 32
+  lora_dropout: 0.05
+  target_modules:
+    - q_proj
+    - k_proj
+    - v_proj
+    - o_proj
+  bias: "none"

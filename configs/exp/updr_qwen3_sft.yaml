@@ -1,0 +1,53 @@
+# UPDR full model SFT with Qwen3-8B
+run_name: "updr_qwen3_sft"
+
+model:
+  name_or_path: "Qwen/Qwen3-8B"
+  use_trigger_head: true
+  use_action_head: true
+  head_dropout: 0.1
+  torch_dtype: "bfloat16"
+  use_flash_attention: false
+
+data:
+  data_dir: "data"
+  train_path: "data/processed/train_updr.jsonl"
+  val_path: "data/processed/val_updr.jsonl"
+  max_length: 2048
+  training_mode: "updr"
+  prompt_mode: "updr_train"
+  num_workers: 4
+
+train:
+  output_dir: "outputs/updr_qwen3_sft"
+  num_epochs: 3
+  per_device_batch_size: 2
+  gradient_accumulation_steps: 8
+  learning_rate: 2.0e-5
+  min_lr: 1.0e-6
+  weight_decay: 0.01
+  max_grad_norm: 1.0
+  warmup_ratio: 0.05
+  mixed_precision: "bf16"
+  gradient_checkpointing: true
+  seed: 42
+  trigger_loss_weight: 0.5
+  action_loss_weight: 0.3
+  use_lora: true
+  use_wandb: false
+  wandb_project: "updr"
+  run_name: "updr_qwen3_sft"
+
+lora:
+  r: 16
+  lora_alpha: 32
+  lora_dropout: 0.05
+  target_modules:
+    - q_proj
+    - k_proj
+    - v_proj
+    - o_proj
+    - gate_proj
+    - up_proj
+    - down_proj
+  bias: "none"

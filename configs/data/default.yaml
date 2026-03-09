@@ -1,0 +1,8 @@
+# Default data config
+data_dir: "data"
+train_path: "data/processed/train_updr.jsonl"
+val_path: "data/processed/val_updr.jsonl"
+max_length: 2048
+training_mode: "updr"       # "updr", "cot", "answer_only"
+prompt_mode: "updr_train"   # "direct", "cot", "updr_train"
+num_workers: 4

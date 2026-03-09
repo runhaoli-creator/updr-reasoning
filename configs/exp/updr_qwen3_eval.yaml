@@ -1,0 +1,31 @@
+# Evaluation config for UPDR full model
+run_name: "updr_qwen3_eval"
+
+model:
+  name_or_path: "outputs/updr_qwen3_dpo/dpo-final"
+  use_trigger_head: true
+  use_action_head: true
+  torch_dtype: "bfloat16"
+
+data:
+  data_dir: "data"
+
+inference:
+  max_new_tokens: 2048
+  max_repair_loops: 2
+  entropy_threshold: 2.0
+  margin_threshold: 1.0
+  trigger_head_threshold: 0.5
+  temperature: 0.6
+  top_p: 0.95
+  mode: "adaptive"
+
+eval:
+  output_dir: "outputs/eval/updr_qwen3"
+  datasets:
+    - aime2024
+    - math500
+    - gpqa_diamond
+    - livecodebench
+  prompt_mode: "updr_train"
+  max_samples: null

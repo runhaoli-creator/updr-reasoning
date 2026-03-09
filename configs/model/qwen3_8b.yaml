@@ -1,0 +1,8 @@
+# Default model config: Qwen3-8B
+name_or_path: "Qwen/Qwen3-8B"
+use_trigger_head: true
+use_action_head: true
+head_dropout: 0.1
+torch_dtype: "bfloat16"
+use_flash_attention: false
+trust_remote_code: true

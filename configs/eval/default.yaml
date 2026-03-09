@@ -1,0 +1,9 @@
+# Evaluation config
+output_dir: "outputs/eval"
+datasets:
+  - aime2024
+  - math500
+  - gpqa_diamond
+  - livecodebench
+prompt_mode: "updr_train"
+max_samples: null        # Set to an integer to limit

@@ -1,0 +1,23 @@
+# DPO training config
+output_dir: "outputs/dpo"
+num_epochs: 1
+per_device_batch_size: 1
+gradient_accumulation_steps: 16
+learning_rate: 5.0e-6
+min_lr: 1.0e-7
+weight_decay: 0.01
+max_grad_norm: 1.0
+warmup_ratio: 0.1
+mixed_precision: "bf16"
+gradient_checkpointing: true
+seed: 42
+
+# DPO-specific
+dpo_beta: 0.1
+dpo_label_smoothing: 0.0
+reference_model_path: ""   # Set to SFT checkpoint, or same as model.name_or_path
+
+use_lora: true
+use_wandb: false
+wandb_project: "updr"
+run_name: "dpo_qwen3_8b"

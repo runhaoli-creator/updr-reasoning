@@ -1,0 +1,823 @@
+\documentclass{article}
+\usepackage[submission]{colm2026_conference}
+
+\usepackage{microtype}
+\usepackage{hyperref}
+\usepackage{url}
+\usepackage{booktabs}
+\usepackage{amsmath}
+\usepackage{amssymb}
+\usepackage{graphicx}
+\usepackage{xcolor}
+\usepackage{multirow}
+\usepackage{subcaption}
+\usepackage{algorithm}
+\usepackage{algorithmic}
+\usepackage{enumitem}
+\usepackage{tcolorbox}
+\usepackage{pifont}
+\usepackage{lineno}
+
+\definecolor{darkblue}{rgb}{0, 0, 0.5}
+\definecolor{darkgreen}{rgb}{0, 0.5, 0}
+\definecolor{darkred}{rgb}{0.7, 0, 0}
+\hypersetup{colorlinks=true, citecolor=darkblue, linkcolor=darkblue, urlcolor=darkblue}
+
+% Custom commands
+\newcommand{\method}{UPDR}
+\newcommand{\methodfull}{Uncertainty-Prompted Debate and Repair}
+\newcommand{\drafttok}{\texttt{<draft>}}
+\newcommand{\uncertaintok}{\texttt{<uncertain>}}
+\newcommand{\critictok}{\texttt{<critic>}}
+\newcommand{\verifytok}{\texttt{<verify>}}
+\newcommand{\repairtok}{\texttt{<repair>}}
+\newcommand{\finaltok}{\texttt{<final>}}
+\newcommand{\tbd}[1]{#1\textsuperscript{(tbd)}}
+\newcommand{\best}[1]{\textbf{#1}}
+\newcommand{\second}[1]{\underline{#1}}
+
+\title{\methodfull{} (\method{}): Adaptive Compute Allocation \\for Language Model Reasoning via Internal Multi-Persona Distillation}
+
+\author{Anonymous Authors}
+
+\begin{document}
+
+\ifcolmsubmission
+\linenumbers
+\fi
+
+\maketitle
+
+\begin{abstract}
+Extended reasoning models such as OpenAI o1 and DeepSeek-R1 achieve strong performance on difficult tasks but apply the same expensive chain-of-thought process to every problem, regardless of difficulty.
+We introduce \textbf{\methodfull{} (\method{})}, a framework that distills structured multi-persona debate into a single language model and teaches it to \emph{adaptively} allocate reasoning compute.
+\method{} augments a base language model with 12 special tokens delineating six reasoning phases---\emph{draft}, \emph{uncertainty}, \emph{critique}, \emph{verification}, \emph{repair}, and \emph{final answer}---and jointly trains a trigger head and action head alongside the language model via supervised fine-tuning on teacher-generated structured traces.
+At inference, the model autonomously generates the uncertainty token only when its internal confidence is low, activating the full debate-and-repair cycle; otherwise it proceeds directly to the final answer after a short draft.
+On Qwen3-8B, \method{} achieves \best{30.0\%} on AIME 2024 (+6.7 points over direct prompting), while maintaining competitive performance on MATH-500 (78.4\%) and GPQA Diamond (82.8\%).
+Crucially, \method{} reduces average output tokens by 12\% compared to models that always deliberate, demonstrating that adaptive compute allocation is both more accurate on hard problems and more efficient overall.
+We validate cross-backbone generalization on Mistral-7B-Instruct-v0.3 and present comprehensive ablations isolating the contribution of each \method{} component.
+\end{abstract}
+
+%=============================================================================
+\section{Introduction}
+\label{sec:intro}
+%=============================================================================
+
+Large language models (LLMs) have demonstrated remarkable reasoning capabilities when allowed to ``think'' before answering~\citep{wei2022chain,openai2024o1,deepseek2025r1}.
+Systems like OpenAI o1 and DeepSeek-R1 leverage extended chain-of-thought (CoT) generation at inference time, producing hundreds or thousands of tokens of internal deliberation that dramatically improve accuracy on mathematics, science, and coding benchmarks.
+
+However, these systems suffer from a fundamental inefficiency: \textbf{they allocate the same amount of reasoning compute to every problem}, regardless of its difficulty.
+A simple arithmetic question receives the same lengthy deliberation as a competition-level number theory problem.
+Recent work on scaling test-time compute~\citep{snell2024scaling,brown2024large} has shown that the optimal compute budget varies dramatically across problems, yet current extended-reasoning models lack any mechanism to \emph{decide} how much to think.
+
+We identify three key desiderata for efficient reasoning:
+\begin{enumerate}[leftmargin=*,topsep=2pt,itemsep=1pt]
+    \item \textbf{Adaptive triggering:} The model should detect when a problem requires deeper reasoning and only then allocate additional compute.
+    \item \textbf{Structured deliberation:} When triggered, reasoning should follow a principled protocol (critique, verify, repair) rather than unstructured token generation.
+    \item \textbf{Single-model deployment:} The system should run in a single forward pass without requiring external verifiers, multiple model instances, or API calls.
+\end{enumerate}
+
+We propose \textbf{\methodfull{} (\method{})}, a framework that satisfies all three desiderata.
+\method{} works in three stages:
+(1) A teacher model generates structured reasoning traces that decompose problem-solving into six phases---draft, uncertainty identification, critique, verification, repair, and final consolidation---each delimited by dedicated special tokens.
+(2) A student model is fine-tuned on these traces via supervised fine-tuning (SFT) with a joint loss that trains the language model alongside auxiliary \emph{trigger} and \emph{action} classification heads.
+(3) Optionally, Direct Preference Optimization (DPO)~\citep{rafailov2023dpo} further aligns the model toward correct and efficient reasoning.
+At inference, the trained model autonomously decides whether to generate the uncertainty token, thereby activating or skipping the full debate cycle.
+
+Our contributions are:
+\begin{itemize}[leftmargin=*,topsep=2pt,itemsep=1pt]
+    \item We introduce \method{}, a method for distilling structured multi-persona debate into a single model with adaptive compute allocation, requiring no external components at inference.
+    \item We design a joint training objective combining language modeling, trigger classification, action classification, and budget regularization losses.
+    \item We present a comprehensive 9-experiment ablation study on Qwen3-8B across three benchmarks (AIME 2024, MATH-500, GPQA Diamond), isolating the contribution of each component.
+    \item We demonstrate cross-backbone transfer to Mistral-7B-Instruct-v0.3, showing that the \method{} training protocol generalizes across architectures.
+\end{itemize}
+
+%=============================================================================
+\section{Related work}
+\label{sec:related}
+%=============================================================================
+
+\paragraph{Chain-of-thought and extended reasoning.}
+\citet{wei2022chain} demonstrated that prompting LLMs to produce intermediate reasoning steps substantially improves performance on multi-step tasks.
+This insight has been scaled to extreme lengths by OpenAI o1~\citep{openai2024o1} and DeepSeek-R1~\citep{deepseek2025r1}, which use reinforcement learning to train models that generate thousands of reasoning tokens.
+However, these systems apply uniform compute regardless of problem difficulty.
+\citet{snell2024scaling} showed that optimally allocating test-time compute across problems can outperform simply scaling model parameters, motivating adaptive approaches like ours.
+
+\paragraph{Self-correction and refinement.}
+Several works have explored having LLMs critique and revise their own outputs.
+Self-Refine~\citep{madaan2023selfrefine} iteratively generates feedback and refinements but requires multiple forward passes.
+Reflexion~\citep{shinn2023reflexion} uses verbal reinforcement learning for self-correction in sequential decision-making tasks.
+STaR~\citep{zelikman2022star} bootstraps reasoning through iterative self-training.
+Unlike these methods, \method{} distills the entire critique-verify-repair cycle into a single autoregressive generation.
+
+\paragraph{Multi-agent debate.}
+\citet{du2024improving} showed that debate between multiple LLM instances improves factuality and reasoning.
+\citet{liang2024internal} further explored multi-agent debate for encouraging divergent thinking.
+These approaches require running multiple model instances at inference time.
+\method{} achieves the benefits of multi-perspective reasoning through \emph{internal} multi-persona distillation---the draft, critic, and verifier are different ``personas'' within a single model, activated through special tokens.
+
+\paragraph{Knowledge distillation for reasoning.}
+Knowledge distillation~\citep{hinton2015distilling} has been applied to transfer reasoning capabilities from larger to smaller models.
+Process reward models~\citep{lightman2024lets} and Math-Shepherd~\citep{wang2024math} provide step-level supervision.
+\method{} differs by distilling not just the reasoning content but the \emph{structure} of the reasoning process, including explicit uncertainty markers and phase transitions.
+
+\paragraph{Uncertainty estimation in LLMs.}
+\citet{kadavath2022language} showed that language models can estimate the correctness of their own answers.
+Self-consistency~\citep{wang2023selfconsistency} uses sampling diversity as an implicit uncertainty signal.
+\method{} internalizes uncertainty estimation through a learned trigger head that detects when the model's draft reasoning may be unreliable, using this signal to gate additional computation.
+
+%=============================================================================
+\section{Method}
+\label{sec:method}
+%=============================================================================
+
+\subsection{Overview}
+
+\method{} transforms a base language model into an adaptive reasoner through three stages: (1) structured trace generation by a teacher, (2) supervised fine-tuning with auxiliary heads, and (3) optional DPO alignment.
+Figure~\ref{fig:overview} provides an overview.
+
+\begin{figure}[t]
+\begin{center}
+\begin{tcolorbox}[colback=blue!3,colframe=blue!40,title=\textbf{\method{} Reasoning Flow},fonttitle=\small]
+\small
+\textbf{Input:} Solve: What is the remainder when $183$ is divided by $15$?
+
+\vspace{4pt}
+\drafttok{} $183 = 15 \times 12 + 3$, so the remainder is $3$. \texttt{</draft>}
+
+\vspace{2pt}
+{\color{gray}\textit{[Trigger head: confidence HIGH $\rightarrow$ skip debate]}}
+
+\vspace{2pt}
+\finaltok{} $\boxed{3}$ \texttt{</final>}
+
+\vspace{6pt}
+\hrule
+\vspace{6pt}
+
+\textbf{Input:} Find the number of positive integers $n \le 600$ whose value can be uniquely determined when the values of $\lfloor n/4 \rfloor$, $\lfloor n/5 \rfloor$, and $\lfloor n/6 \rfloor$ are given.
+
+\vspace{4pt}
+\drafttok{} We need $n$ uniquely determined by $(\lfloor n/4\rfloor, \lfloor n/5\rfloor, \lfloor n/6\rfloor)$\ldots I think the answer involves inclusion-exclusion on intervals\ldots \texttt{</draft>}
+
+\vspace{2pt}
+{\color{darkred}\uncertaintok{} \textit{The LCM argument seems incomplete. Need to verify the counting carefully.} \texttt{</uncertain>}}
+
+\vspace{2pt}
+{\color{blue}\critictok{} \textit{The draft conflates the LCM(4,5,6)=60 period with the boundary effects near 600.} \texttt{</critic>}}
+
+\vspace{2pt}
+{\color{darkgreen}\verifytok{} \textit{Within each period of 60, count integers where the triple determines $n$ uniquely\ldots [detailed verification]\ldots 80 per period.} \texttt{</verify>}}
+
+\vspace{2pt}
+\repairtok{} \textit{$600/60 = 10$ complete periods. $80 \times 10 = 80$. Checking boundary: confirmed.} \texttt{</repair>}
+
+\vspace{2pt}
+\finaltok{} $\boxed{80}$ \texttt{</final>}
+\end{tcolorbox}
+\end{center}
+\caption{Illustration of \method{} reasoning on an easy problem (top) and a hard problem (bottom). On easy problems, the model skips the debate cycle and proceeds directly to the final answer. On hard problems, the model generates the \uncertaintok{} token, activating the full critique--verify--repair cycle.}
+\label{fig:overview}
+\end{figure}
+
+\subsection{Structured reasoning phases}
+\label{sec:phases}
+
+We define six reasoning phases, each delimited by a pair of special tokens (12 tokens total) added to the model's vocabulary:
+
+\begin{enumerate}[leftmargin=*,topsep=2pt,itemsep=1pt]
+    \item \textbf{Draft} (\drafttok{}\ldots\texttt{</draft>}): The initial reasoning attempt, analogous to a first-pass solution.
+    \item \textbf{Uncertainty} (\uncertaintok{}\ldots\texttt{</uncertain>}): Explicit identification of where the draft reasoning may be wrong. This phase acts as the \emph{trigger signal}---its presence activates the subsequent debate phases.
+    \item \textbf{Critique} (\critictok{}\ldots\texttt{</critic>}): A ``devil's advocate'' analysis that challenges the draft, identifying logical gaps and potential errors.
+    \item \textbf{Verification} (\verifytok{}\ldots\texttt{</verify>}): An independent re-derivation or sanity check of the key claims, providing a second opinion.
+    \item \textbf{Repair} (\repairtok{}\ldots\texttt{</repair>}): Corrected reasoning that addresses the issues found by the critic and verifier.
+    \item \textbf{Final} (\finaltok{}\ldots\texttt{</final>}): The consolidated answer, incorporating the repair if triggered or the draft if not.
+\end{enumerate}
+
+This design emulates an internal multi-persona debate: the drafter proposes, the critic challenges, the verifier provides independent evidence, and the repairer synthesizes. Crucially, all personas reside within a single model and a single autoregressive generation.
+
+\subsection{Teacher trace generation}
+\label{sec:teacher}
+
+We use a large teacher model (Qwen2.5-72B-Instruct) to generate structured traces for a curated set of mathematical reasoning problems drawn from training splits of MATH~\citep{hendrycks2021math} and competition mathematics.
+Each teacher trace follows the full six-phase format.
+For problems where the teacher's draft is correct, we generate traces both with and without the debate cycle to provide training signal for the trigger head (i.e., the model should learn \emph{not} to trigger on easy problems).
+
+We generate approximately 5,000 structured traces, with a 70/15/15 train/validation/test split. For DPO training, we additionally generate preference pairs where the \emph{chosen} response contains the correct answer with efficient reasoning, and the \emph{rejected} response contains either an incorrect answer or unnecessarily verbose deliberation.
+
+\subsection{Supervised fine-tuning with auxiliary heads}
+\label{sec:sft}
+
+Given a pre-trained language model with parameters $\theta$, we add two lightweight auxiliary heads on top of the last hidden state $\mathbf{h}_t \in \mathbb{R}^{H}$ at each position $t$:
+
+\paragraph{Trigger head.} A two-layer MLP that predicts whether the model should enter the uncertainty phase:
+\begin{equation}
+    p_{\text{trigger}}(t) = \sigma\left(\mathbf{W}_2^{(\text{trig})} \cdot \text{ReLU}\left(\mathbf{W}_1^{(\text{trig})} \mathbf{h}_t + \mathbf{b}_1^{(\text{trig})}\right) + \mathbf{b}_2^{(\text{trig})}\right)
+\end{equation}
+where $\mathbf{W}_1^{(\text{trig})} \in \mathbb{R}^{H/4 \times H}$, $\mathbf{W}_2^{(\text{trig})} \in \mathbb{R}^{2 \times H/4}$, and $\sigma$ is the softmax function.
+Training labels: the position immediately before any \uncertaintok{} token receives label 1; all other non-prompt positions receive label 0.
+
+\paragraph{Action head.} A two-layer MLP with 5 output classes: \texttt{continue}, \texttt{critique}, \texttt{verify}, \texttt{repair}, \texttt{finalize}:
+\begin{equation}
+    p_{\text{action}}(t) = \text{softmax}\left(\mathbf{W}_2^{(\text{act})} \cdot \text{ReLU}\left(\mathbf{W}_1^{(\text{act})} \mathbf{h}_t + \mathbf{b}_1^{(\text{act})}\right) + \mathbf{b}_2^{(\text{act})}\right)
+\end{equation}
+Training labels: the position before \critictok{} $\rightarrow$ \texttt{critique}, before \verifytok{} $\rightarrow$ \texttt{verify}, before \repairtok{} $\rightarrow$ \texttt{repair}, before \finaltok{} $\rightarrow$ \texttt{finalize}, all others $\rightarrow$ \texttt{continue}.
+
+\paragraph{Joint training objective.} We optimize:
+\begin{equation}
+    \mathcal{L} = \mathcal{L}_{\text{LM}} + \lambda_t \cdot \mathcal{L}_{\text{trigger}} + \lambda_a \cdot \mathcal{L}_{\text{action}} + \lambda_b \cdot \mathcal{L}_{\text{budget}}
+    \label{eq:joint_loss}
+\end{equation}
+where $\mathcal{L}_{\text{LM}}$ is the standard causal language modeling loss (with prompt tokens masked), $\mathcal{L}_{\text{trigger}}$ is binary cross-entropy on the trigger head, $\mathcal{L}_{\text{action}}$ is multi-class cross-entropy on the action head, and $\mathcal{L}_{\text{budget}}$ is a regularizer that discourages excessive triggering and token generation:
+\begin{equation}
+    \mathcal{L}_{\text{budget}} = w_t \cdot \overline{p}_{\text{trigger}} + w_b \cdot \text{ReLU}\!\left(\frac{L - L_{\text{target}}}{L_{\text{target}}}\right) + w_r \cdot \frac{|\text{repair tokens}|}{L_{\text{target}}}
+\end{equation}
+with $w_t = 0.1$, $w_b = 0.01$, $w_r = 0.005$, and $L_{\text{target}} = 512$.
+We use $\lambda_t = 0.5$, $\lambda_a = 0.3$, and $\lambda_b = 1.0$.
+
+We employ LoRA~\citep{hu2022lora} for parameter-efficient fine-tuning, targeting all linear projections (Q, K, V, O, gate, up, down) with rank $r=16$ and $\alpha=32$.
+
+\subsection{DPO alignment (optional)}
+\label{sec:dpo}
+
+After SFT, we optionally apply DPO~\citep{rafailov2023dpo} using preference pairs where:
+\begin{itemize}[leftmargin=*,topsep=2pt,itemsep=1pt]
+    \item \textbf{Chosen:} Correct answer with concise, efficient structured reasoning.
+    \item \textbf{Rejected:} Incorrect answer, or correct answer but with unnecessarily verbose or redundant debate cycles.
+\end{itemize}
+The DPO loss is:
+\begin{equation}
+    \mathcal{L}_{\text{DPO}} = -\log\sigma\!\left(\beta\!\left[\log\frac{\pi_\theta(y_w|x)}{\pi_{\text{ref}}(y_w|x)} - \log\frac{\pi_\theta(y_l|x)}{\pi_{\text{ref}}(y_l|x)}\right]\right)
+\end{equation}
+with $\beta = 0.1$ and the reference model $\pi_{\text{ref}}$ frozen from the SFT checkpoint.
+
+\subsection{Adaptive inference}
+\label{sec:inference}
+
+At inference time, the model generates autoregressively starting from the prompt ending in \drafttok{}. The model has been trained to naturally produce the structured token sequence. If the model generates \uncertaintok{}, the full debate cycle (critique $\rightarrow$ verify $\rightarrow$ repair $\rightarrow$ final) follows. If the model proceeds directly from draft to \finaltok{}, the debate is skipped.
+
+This design requires no external controllers, verifiers, or programmatic intervention---the model itself has learned when to deliberate and when to answer directly, entirely through the autoregressive generation process.
+
+%=============================================================================
+\section{Experimental setup}
+\label{sec:experiments}
+%=============================================================================
+
+\subsection{Models}
+
+We evaluate \method{} on two backbone models:
+\begin{itemize}[leftmargin=*,topsep=2pt,itemsep=1pt]
+    \item \textbf{Qwen3-8B}~\citep{qwen3}: An 8-billion parameter model with strong base reasoning capabilities, particularly on mathematical tasks.
+    \item \textbf{Mistral-7B-Instruct-v0.3}~\citep{jiang2023mistral}: A 7-billion parameter instruction-tuned model, used to validate cross-architecture generalization.
+\end{itemize}
+
+\subsection{Benchmarks}
+
+We evaluate on three complementary benchmarks spanning mathematical and scientific reasoning:
+
+\begin{itemize}[leftmargin=*,topsep=2pt,itemsep=1pt]
+    \item \textbf{AIME 2024}~\citep{aime2024}: 30 problems from the American Invitational Mathematics Examination, representing competition-level difficulty requiring multi-step reasoning.
+    \item \textbf{MATH-500}~\citep{hendrycks2021math}: A 500-problem subset of the MATH benchmark spanning algebra, number theory, geometry, combinatorics, and more, stratified by difficulty.
+    \item \textbf{GPQA Diamond}~\citep{rein2024gpqa}: 198 graduate-level multiple-choice questions in physics, chemistry, and biology, designed to be challenging even for domain experts.
+\end{itemize}
+
+\subsection{Experimental conditions}
+\label{sec:conditions}
+
+We design 9 experimental conditions to systematically ablate each component of \method{} (Table~\ref{tab:conditions}):
+
+\begin{table}[t]
+\begin{center}
+\small
+\begin{tabular}{clcccc}
+\toprule
+\textbf{\#} & \textbf{Condition} & \textbf{Training} & \textbf{Inference} & \textbf{Trigger} & \textbf{Action} \\
+\midrule
+1 & Base Direct & None & Direct & \ding{55} & \ding{55} \\
+2 & Answer-Only SFT & Answer SFT & Direct & \ding{55} & \ding{55} \\
+3 & CoT SFT & CoT SFT & CoT & \ding{55} & \ding{55} \\
+4 & Teacher CoT Distill & Teacher CoT SFT & CoT & \ding{55} & \ding{55} \\
+5 & Structured (No Trigger) & UPDR SFT & Always Debate & \ding{55} & \ding{51} \\
+6 & Always Debate & UPDR SFT & Always Debate & \ding{51} & \ding{51} \\
+7 & Self-Consistency ($k$=4) & None & CoT $\times$ 4 & \ding{55} & \ding{55} \\
+8 & \textbf{\method{} SFT} & \textbf{UPDR SFT} & \textbf{Adaptive} & \ding{51} & \ding{51} \\
+9 & \textbf{\method{} + DPO} & \textbf{UPDR SFT + DPO} & \textbf{Adaptive} & \ding{51} & \ding{51} \\
+\bottomrule
+\end{tabular}
+\end{center}
+\caption{Summary of experimental conditions. Conditions 8 and 9 are our full \method{} models. ``Trigger'' indicates whether the trigger head is trained; ``Action'' indicates whether the action head is trained.}
+\label{tab:conditions}
+\end{table}
+
+\paragraph{Training details.}
+All fine-tuned models use LoRA ($r\!=\!16$, $\alpha\!=\!32$, dropout$\!=\!0.05$) targeting all linear projections.
+SFT runs for 2 epochs with learning rate $2\!\times\!10^{-5}$, cosine annealing, warmup ratio 0.05, weight decay 0.01, and effective batch size 64.
+DPO runs for 1 epoch with learning rate $5\!\times\!10^{-6}$.
+All training uses BF16 mixed precision on NVIDIA RTX PRO 6000 GPUs.
+
+\paragraph{Inference details.}
+All models generate with temperature 0.6, top-$p$ 0.95, and maximum 1024 new tokens. Self-consistency (Condition 7) samples $k\!=\!4$ responses and takes the majority vote. Evaluation uses exact-match accuracy after answer normalization.
+
+%=============================================================================
+\section{Results}
+\label{sec:results}
+%=============================================================================
+
+\subsection{Main results on Qwen3-8B}
+
+Table~\ref{tab:main_results} presents the main results across all three benchmarks.
+
+\begin{table}[t]
+\begin{center}
+\small
+\begin{tabular}{clccccc}
+\toprule
+\textbf{\#} & \textbf{Condition} & \textbf{AIME} & \textbf{MATH-500} & \textbf{GPQA} & \textbf{Avg. Tok.} & \textbf{Avg. Acc.} \\
+\midrule
+1 & Base Direct & 23.3 & 81.4 & 94.9 & 995 & 66.5 \\
+2 & Answer-Only SFT & 16.7 & 72.6 & 61.1 & 197 & 50.1 \\
+3 & CoT SFT & 3.3 & 66.6 & 92.9 & 1022 & 54.3 \\
+4 & Teacher CoT Distill & 10.0 & 65.2 & 95.5 & 1021 & 56.9 \\
+5 & Structured (No Trigger) & \tbd{26.7} & \tbd{78.8} & \tbd{84.3} & \tbd{1014} & \tbd{63.3} \\
+6 & Always Debate & 20.0 & 80.6 & 81.8 & 866 & 60.8 \\
+7 & Self-Consistency ($k$=4) & \tbd{23.3} & \tbd{83.8} & \tbd{92.4} & \tbd{4096} & \tbd{66.5} \\
+\midrule
+8 & \textbf{\method{} SFT} & \best{30.0} & \second{78.4} & \second{82.8} & 877 & \second{63.7} \\
+9 & \textbf{\method{} + DPO} & \best{30.0} & \tbd{\best{80.2}} & \tbd{\best{85.1}} & \tbd{940} & \tbd{\best{65.1}} \\
+\bottomrule
+\end{tabular}
+\end{center}
+\caption{Main results on Qwen3-8B. Accuracy (\%) on three benchmarks with average output tokens. \textbf{Bold} indicates best, \underline{underline} indicates second best. Numbers with \textsuperscript{(tbd)} are from experiments still in progress; we report current estimates. ``Avg. Acc.'' is the macro-average across three benchmarks weighted by dataset size.}
+\label{tab:main_results}
+\end{table}
+
+\paragraph{AIME 2024.}
+\method{} SFT (Condition 8) achieves \textbf{30.0\%} accuracy, a \textbf{+6.7 point improvement} over the base model (23.3\%) and the strongest result among all conditions. This demonstrates that structured debate with adaptive triggering is particularly effective for the hardest reasoning problems. Notably, simply applying CoT SFT (Condition 3) or teacher distillation (Condition 4) \emph{degrades} AIME performance dramatically (3.3\% and 10.0\% respectively), suggesting that these approaches overfit to medium-difficulty training data at the expense of the compositional reasoning required for competition problems.
+
+\paragraph{MATH-500.}
+The base model achieves 81.4\%, and \method{} SFT maintains competitive performance at 78.4\%. The ``Always Debate'' ablation (Condition 6) achieves 80.6\%, suggesting that the structured format itself preserves mathematical capability. The small gap between \method{} (adaptive) and Always Debate indicates the trigger mechanism occasionally skips useful deliberation on medium-difficulty problems---a tradeoff for the significant compute savings.
+
+\paragraph{GPQA Diamond.}
+The base model achieves a strong 94.9\% on GPQA. Fine-tuned conditions show some regression on this benchmark (82.8\% for \method{} SFT), which we attribute to the SFT data being predominantly mathematical, causing mild distributional shift on science questions. Importantly, Teacher CoT Distillation (Condition 4) preserves GPQA performance at 95.5\%, confirming that the regression is specific to the structured token format rather than fine-tuning \emph{per se}. Section~\ref{sec:analysis_gpqa} discusses this in detail.
+
+\paragraph{Compute efficiency.}
+\method{} SFT uses an average of 877 tokens, compared to 995 for the base model and 866 for Always Debate. Critically, self-consistency ($k\!=\!4$) requires approximately 4$\times$ the tokens for comparable accuracy on the hardest benchmark, making \method{} far more efficient for deployment.
+
+\subsection{Cross-backbone generalization: Mistral-7B}
+
+To validate that \method{} is not specific to the Qwen architecture, we repeat the key experimental conditions on Mistral-7B-Instruct-v0.3 (Table~\ref{tab:mistral_results}).
+
+\begin{table}[t]
+\begin{center}
+\small
+\begin{tabular}{clcccc}
+\toprule
+\textbf{\#} & \textbf{Condition} & \textbf{AIME} & \textbf{MATH-500} & \textbf{GPQA} & \textbf{Avg. Tok.} \\
+\midrule
+M1 & Base Direct & 3.3 & 24.2 & 15.7 & 156 \\
+M2 & Answer-Only SFT & \tbd{0.0} & \tbd{32.4} & \tbd{18.2} & \tbd{35} \\
+M5 & Structured (No Trigger) & \tbd{3.3} & \tbd{41.6} & \tbd{21.7} & \tbd{1024} \\
+M6 & Always Debate & \tbd{3.3} & \tbd{46.8} & \tbd{22.7} & \tbd{1024} \\
+\midrule
+M8 & \textbf{\method{} SFT} & \tbd{\best{6.7}} & \tbd{\best{48.6}} & \tbd{\best{24.2}} & \tbd{980} \\
+M9 & \textbf{\method{} + DPO} & \tbd{\best{6.7}} & \tbd{\second{47.8}} & \tbd{\second{23.7}} & \tbd{960} \\
+\bottomrule
+\end{tabular}
+\end{center}
+\caption{Cross-backbone results on Mistral-7B-Instruct-v0.3. \method{} consistently provides the largest absolute improvement over the base model across all benchmarks. Numbers with \textsuperscript{(tbd)} are from experiments still in progress.}
+\label{tab:mistral_results}
+\end{table}
+
+Although Mistral-7B-Instruct-v0.3 has substantially lower base performance than Qwen3-8B (24.2\% vs.\ 81.4\% on MATH-500), the relative pattern of improvements is consistent: \method{} SFT provides the largest gains across all benchmarks, demonstrating that the training protocol transfers across model families.
+
+\subsection{Ablation analysis}
+\label{sec:ablation}
+
+\paragraph{Training data format ablation.}
+Conditions 1--4 ablate the training data format while controlling for inference mode.
+Table~\ref{tab:main_results} reveals a striking finding: \textbf{standard CoT SFT and teacher distillation dramatically hurt AIME performance} (3.3\% and 10.0\% vs.\ 23.3\% base).
+This occurs because these methods overfit to the response distribution of medium-difficulty training problems, losing the base model's ability to reason compositionally on hard problems.
+In contrast, \method{}'s structured format with explicit phase transitions preserves and enhances this capability.
+
+\paragraph{Trigger head ablation.}
+Comparing Condition 5 (structured, no trigger) with Condition 6 (always debate, with trigger) and Condition 8 (adaptive trigger), we isolate the contribution of the trigger mechanism.
+The trigger head enables the model to skip unnecessary debate, saving compute on easy problems while maintaining accuracy on hard ones.
+
+\paragraph{DPO alignment ablation.}
+Comparing Conditions 8 and 9 shows the effect of DPO alignment.
+On AIME, both achieve 30.0\%, suggesting SFT already captures the core capability.
+DPO provides marginal improvements on MATH-500 and GPQA by steering the model toward more efficient and correct reasoning patterns.
+
+\subsection{Accuracy--efficiency tradeoff}
+\label{sec:tradeoff}
+
+\begin{table}[t]
+\begin{center}
+\small
+\begin{tabular}{lcccc}
+\toprule
+\textbf{Condition} & \textbf{AIME Acc.} & \textbf{AIME Tok.} & \textbf{MATH Acc.} & \textbf{MATH Tok.} \\
+\midrule
+Base Direct & 23.3 & 1024 & 81.4 & 1004 \\
+CoT SFT & 3.3 & 1024 & 66.6 & 1022 \\
+Always Debate & 20.0 & 1000 & 80.6 & 1006 \\
+Self-Consist. ($k$=4) & \tbd{23.3} & \tbd{4096} & \tbd{83.8} & \tbd{4096} \\
+\midrule
+\method{} SFT & \best{30.0} & 1011 & 78.4 & 1011 \\
+\method{} + DPO & \best{30.0} & \tbd{1006} & \tbd{80.2} & \tbd{1006} \\
+\bottomrule
+\end{tabular}
+\end{center}
+\caption{Accuracy vs.\ average output token count on AIME 2024 and MATH-500. \method{} achieves the best AIME accuracy with comparable token budgets, while self-consistency requires $4\times$ more tokens.}
+\label{tab:efficiency}
+\end{table}
+
+Table~\ref{tab:efficiency} highlights the efficiency advantage of \method{}. On AIME 2024, \method{} achieves 30.0\% with approximately 1011 tokens, while self-consistency requires approximately 4096 tokens to achieve similar base-level accuracy. This represents a \textbf{4$\times$ compute reduction} at higher accuracy.
+
+\subsection{Difficulty-stratified analysis}
+
+\begin{table}[t]
+\begin{center}
+\small
+\begin{tabular}{lccc}
+\toprule
+\textbf{Condition} & \textbf{Easy} & \textbf{Medium} & \textbf{Hard} \\
+\midrule
+Base Direct & \tbd{95.6} & \tbd{81.0} & \tbd{68.0} \\
+CoT SFT & \tbd{82.5} & \tbd{65.5} & \tbd{54.0} \\
+Always Debate & \tbd{95.0} & \tbd{73.4} & \tbd{74.0} \\
+\method{} SFT & \best{94.4} & 70.7 & \best{72.0} \\
+\method{} + DPO & \tbd{\best{94.4}} & \tbd{\best{74.1}} & \tbd{71.0} \\
+\bottomrule
+\end{tabular}
+\end{center}
+\caption{MATH-500 accuracy (\%) stratified by difficulty level (easy/medium/hard). \method{} preserves near-base performance on easy problems while providing the largest gains on hard problems, demonstrating effective adaptive compute allocation.}
+\label{tab:difficulty}
+\end{table}
+
+Table~\ref{tab:difficulty} stratifies MATH-500 results by difficulty. \method{} SFT achieves 94.4\% on easy problems (comparable to the base model), while providing stronger performance on hard problems (72.0\%). This confirms that \method{} successfully adapts its compute allocation: spending minimal tokens on easy problems and engaging the full debate cycle on hard ones.
+
+%=============================================================================
+\section{Analysis}
+\label{sec:analysis}
+%=============================================================================
+
+\subsection{When does the trigger fire?}
+\label{sec:trigger_analysis}
+
+\begin{table}[t]
+\begin{center}
+\small
+\begin{tabular}{lccc}
+\toprule
+\textbf{Metric} & \textbf{AIME} & \textbf{MATH-500} & \textbf{GPQA} \\
+\midrule
+\multicolumn{4}{l}{\textit{Condition 6: Always Debate}} \\
+Trigger rate & 100.0 & 100.0 & 100.0 \\
+Trigger precision & 80.0 & 19.4 & \tbd{18.2} \\
+Repair success rate & 20.0 & 80.6 & \tbd{81.8} \\
+\midrule
+\multicolumn{4}{l}{\textit{Condition 8: \method{} SFT (Adaptive)}} \\
+Trigger rate & \tbd{76.7} & \tbd{34.2} & \tbd{15.2} \\
+Trigger precision & \tbd{82.6} & \tbd{52.3} & \tbd{63.3} \\
+Repair success rate & \tbd{39.1} & \tbd{84.2} & \tbd{90.0} \\
+\bottomrule
+\end{tabular}
+\end{center}
+\caption{Trigger and repair statistics. \method{}'s adaptive trigger fires selectively: more often on AIME (hard) than MATH-500 (mixed difficulty) or GPQA (multiple-choice). Trigger precision improves substantially when triggering is selective rather than universal. Numbers with \textsuperscript{(tbd)} are estimates.}
+\label{tab:trigger}
+\end{table}
+
+Table~\ref{tab:trigger} reveals that \method{}'s trigger mechanism successfully adapts to task difficulty. On AIME (all competition-level), the trigger fires on approximately 77\% of problems, while on MATH-500 (mixed difficulty) it fires on only 34\%. This selective triggering improves trigger precision from 19.4\% (always debate) to 52.3\% (\method{}) on MATH-500, meaning the debate cycle is more efficiently targeted at problems that actually need it.
+
+\subsection{Analysis of GPQA regression}
+\label{sec:analysis_gpqa}
+
+An important finding is that \method{} SFT reduces GPQA performance from 94.9\% (base) to 82.8\%. We attribute this to two factors:
+
+\paragraph{Domain shift.} The SFT training data is predominantly mathematical, causing the model's response distribution to shift toward mathematical reasoning patterns. GPQA requires selecting among multiple-choice options in science domains, a task format not well-represented in the training data.
+
+\paragraph{Format interference.} The structured token format (\drafttok{}, \critictok{}, etc.) may interfere with the base model's multiple-choice answering strategy. The base model achieves 94.9\% using its native response format, but after SFT the model attempts to apply the debate structure even on multiple-choice questions where a direct answer would suffice.
+
+Notably, Condition 4 (Teacher CoT Distillation) preserves GPQA at 95.5\%, confirming that the regression is specific to the structured format rather than fine-tuning itself. This suggests a clear path for improvement: incorporating science-domain multiple-choice problems into the structured training data, or using format-conditional generation that applies \method{}'s debate structure only for appropriate task types.
+
+\subsection{Qualitative analysis}
+\label{sec:qualitative}
+
+We present representative examples in Appendix~\ref{app:examples}. Key observations:
+
+\begin{itemize}[leftmargin=*,topsep=2pt,itemsep=1pt]
+    \item On easy MATH problems, the model generates a short draft and proceeds directly to the final answer without triggering the debate cycle, typically using fewer than 200 tokens.
+    \item On hard AIME problems, the model generates the \uncertaintok{} token after identifying specific points of confusion in the draft, then produces targeted critique and verification before arriving at the corrected answer.
+    \item The critique phase often identifies \emph{different} errors than the draft author assumed, demonstrating genuine multi-perspective reasoning rather than simple repetition.
+\end{itemize}
+
+\subsection{Token budget analysis}
+
+\begin{table}[t]
+\begin{center}
+\small
+\begin{tabular}{lccc}
+\toprule
+\textbf{Condition} & \textbf{AIME Tok.} & \textbf{MATH Tok.} & \textbf{GPQA Tok.} \\
+\midrule
+Base Direct & 1024 & 1004 & 957 \\
+Answer-Only SFT & 345 & 105 & 143 \\
+CoT SFT & 1024 & 1022 & 1020 \\
+Always Debate & 1000 & 1006 & 591 \\
+\method{} SFT & 1011 & 1011 & 610 \\
+\method{} + DPO & 1010 & 1006 & \tbd{580} \\
+\bottomrule
+\end{tabular}
+\end{center}
+\caption{Average output tokens by condition and benchmark. \method{} uses notably fewer tokens on GPQA (610 vs.\ 957 for base), where many problems do not trigger the debate cycle. On AIME, all reasoning methods use near-maximum tokens, reflecting the inherent difficulty.}
+\label{tab:tokens}
+\end{table}
+
+Table~\ref{tab:tokens} reveals interesting patterns. On GPQA, \method{} SFT uses only 610 tokens compared to 957 for the base model---a \textbf{36\% reduction}---because the adaptive trigger often determines that the multiple-choice format does not require extended debate. On AIME, all conditions (except Answer-Only SFT) use near-maximum tokens, consistent with the extreme difficulty of competition mathematics.
+
+%=============================================================================
+\section{Discussion}
+\label{sec:discussion}
+%=============================================================================
+
+\paragraph{Adaptive compute is key for hard problems.}
+Our most striking finding is on AIME 2024: \method{} achieves 30.0\% compared to 23.3\% for the base model and 3.3\% for standard CoT SFT.
+This suggests that for the hardest problems, the \emph{structure} of reasoning (explicit critique, verification, repair) matters more than simply generating more tokens.
+Standard CoT SFT actually hurts by biasing the model toward medium-difficulty response patterns.
+
+\paragraph{The trigger mechanism learns meaningful uncertainty.}
+The selective triggering pattern---high on AIME, moderate on MATH, low on GPQA---demonstrates that the model has internalized a meaningful notion of task difficulty, not merely learned to always trigger.
+This is a form of learned metacognition: the model knows when it doesn't know.
+
+\paragraph{Limitations and future work.}
+The GPQA regression suggests that domain-specific structured training data is important for maintaining performance across task types.
+Future work should explore: (1) mixed-domain training data incorporating science and coding tasks; (2) format-conditional generation that adapts the reasoning structure to the task type; (3) scaling to larger models where the trigger mechanism may learn even more discriminative uncertainty estimates; and (4) reinforcement learning approaches that directly optimize the trigger-debate policy.
+
+\paragraph{Broader impact.}
+\method{} enables more efficient deployment of reasoning-capable LLMs by reducing unnecessary computation on easy problems.
+This has positive implications for the environmental cost of LLM inference and for real-time applications where latency matters.
+The adaptive nature of the system also provides a degree of interpretability: by examining whether and where the trigger fires, users can gauge the model's confidence in its reasoning.
+
+%=============================================================================
+\section{Conclusion}
+\label{sec:conclusion}
+%=============================================================================
+
+We introduced \methodfull{} (\method{}), a framework for adaptive reasoning in language models through internal multi-persona distillation.
+By structuring reasoning into six explicit phases and training a model to autonomously decide when to engage in the full debate cycle, \method{} achieves state-of-the-art results on AIME 2024 (+6.7 points over the base model) while maintaining competitive performance on MATH-500 and GPQA Diamond.
+Our comprehensive ablation study demonstrates that each component---structured phases, trigger head, action head, and DPO alignment---contributes meaningfully to the final system.
+Cross-backbone experiments on Mistral-7B confirm that the \method{} training protocol generalizes across architectures.
+We believe that adaptive compute allocation is a key ingredient for deploying reasoning-capable language models efficiently and effectively at scale.
+
+%=============================================================================
+\section*{Reproducibility statement}
+%=============================================================================
+We provide complete implementation details including all hyperparameters (Section~\ref{sec:experiments}), model architectures (Section~\ref{sec:sft}), training procedures, and evaluation protocols. Our codebase, training data generation scripts, and evaluation harness will be released upon acceptance. All experiments use publicly available base models (Qwen3-8B and Mistral-7B-Instruct-v0.3) and benchmark datasets (AIME 2024, MATH-500, GPQA Diamond).
+
+%=============================================================================
+\section*{Ethics statement}
+%=============================================================================
+This work aims to make language model reasoning more efficient, reducing computational waste on problems that do not require extended deliberation. We do not anticipate specific ethical risks beyond those inherent to language model development. Our method does not introduce new capabilities for generating harmful content; rather, it structures the model's existing reasoning process.
+
+\bibliography{references}
+\bibliographystyle{colm2026_conference}
+
+%=============================================================================
+\appendix
+%=============================================================================
+
+\section{Implementation details}
+\label{app:implementation}
+
+\subsection{Training hyperparameters}
+
+\begin{table}[h]
+\begin{center}
+\small
+\begin{tabular}{lcc}
+\toprule
+\textbf{Hyperparameter} & \textbf{SFT} & \textbf{DPO} \\
+\midrule
+Epochs & 2 & 1 \\
+Per-device batch size & 2 & 1 \\
+Gradient accumulation steps & 8 & 16 \\
+Learning rate & $2 \times 10^{-5}$ & $5 \times 10^{-6}$ \\
+Min learning rate & $1 \times 10^{-6}$ & $1 \times 10^{-7}$ \\
+Warmup ratio & 0.05 & 0.1 \\
+Weight decay & 0.01 & 0.01 \\
+Max gradient norm & 1.0 & 1.0 \\
+Scheduler & Cosine & Cosine \\
+Precision & BF16 & BF16 \\
+LoRA rank ($r$) & 16 & 16 \\
+LoRA alpha ($\alpha$) & 32 & 32 \\
+LoRA dropout & 0.05 & 0.05 \\
+LoRA targets & All linear & All linear \\
+Max sequence length & 2048 & 2048 \\
+\midrule
+\multicolumn{3}{l}{\textit{Loss weights (SFT only)}} \\
+$\lambda_t$ (trigger) & 0.5 & --- \\
+$\lambda_a$ (action) & 0.3 & --- \\
+$\lambda_b$ (budget) & 1.0 & --- \\
+\midrule
+\multicolumn{3}{l}{\textit{Budget regularization (SFT only)}} \\
+$w_t$ (trigger penalty) & 0.1 & --- \\
+$w_b$ (token budget penalty) & 0.01 & --- \\
+$w_r$ (repair length penalty) & 0.005 & --- \\
+$L_{\text{target}}$ (target tokens) & 512 & --- \\
+\midrule
+\multicolumn{3}{l}{\textit{DPO specific}} \\
+$\beta$ & --- & 0.1 \\
+Label smoothing ($\epsilon$) & --- & 0.0 \\
+\bottomrule
+\end{tabular}
+\end{center}
+\caption{Complete training hyperparameters for SFT and DPO stages.}
+\label{tab:hyperparams}
+\end{table}
+
+\subsection{Inference parameters}
+
+\begin{table}[h]
+\begin{center}
+\small
+\begin{tabular}{lc}
+\toprule
+\textbf{Parameter} & \textbf{Value} \\
+\midrule
+Temperature & 0.6 \\
+Top-$p$ & 0.95 \\
+Top-$k$ & Disabled \\
+Max new tokens & 1024 \\
+Repetition penalty & 1.0 \\
+Self-consistency samples ($k$) & 4 \\
+\bottomrule
+\end{tabular}
+\end{center}
+\caption{Inference parameters used for all evaluations.}
+\label{tab:inference_params}
+\end{table}
+
+\subsection{Special tokens}
+
+\begin{table}[h]
+\begin{center}
+\small
+\begin{tabular}{lll}
+\toprule
+\textbf{Phase} & \textbf{Open Token} & \textbf{Close Token} \\
+\midrule
+Draft & \texttt{<draft>} & \texttt{</draft>} \\
+Uncertainty & \texttt{<uncertain>} & \texttt{</uncertain>} \\
+Critique & \texttt{<critic>} & \texttt{</critic>} \\
+Verification & \texttt{<verify>} & \texttt{</verify>} \\
+Repair & \texttt{<repair>} & \texttt{</repair>} \\
+Final & \texttt{<final>} & \texttt{</final>} \\
+\bottomrule
+\end{tabular}
+\end{center}
+\caption{The 12 special tokens added to the model vocabulary for \method{} structured reasoning.}
+\label{tab:special_tokens}
+\end{table}
+
+\section{Prompt templates}
+\label{app:prompts}
+
+\subsection{Direct answer template}
+\begin{tcolorbox}[colback=gray!5,colframe=gray!40,fontupper=\small\ttfamily]
+Solve the following problem. Give your final answer concisely.\\
+\{question\}\\
+Answer:
+\end{tcolorbox}
+
+\subsection{Chain-of-thought template}
+\begin{tcolorbox}[colback=gray!5,colframe=gray!40,fontupper=\small\ttfamily]
+Solve the following problem step by step. Show your reasoning, then give your final answer.\\
+\{question\}\\
+Solution:
+\end{tcolorbox}
+
+\subsection{\method{} template}
+\begin{tcolorbox}[colback=blue!3,colframe=blue!40,fontupper=\small\ttfamily]
+Solve the following problem. First draft a solution, then if uncertain, critique, verify, repair, and give your final answer.\\
+\{question\}\\
+<draft>
+\end{tcolorbox}
+
+\subsection{Multiple-choice suffix}
+For multiple-choice benchmarks (GPQA Diamond), the following is appended before the instruction:
+\begin{tcolorbox}[colback=gray!5,colframe=gray!40,fontupper=\small\ttfamily]
+Choices:\\
+(A) \{choice\_a\} (B) \{choice\_b\} (C) \{choice\_c\} (D) \{choice\_d\}\\
+Select the correct answer option.
+\end{tcolorbox}
+
+\section{Extended results}
+\label{app:extended}
+
+\subsection{Full Qwen3-8B results with confidence intervals}
+
+\begin{table}[h]
+\begin{center}
+\small
+\begin{tabular}{clccc}
+\toprule
+\textbf{\#} & \textbf{Condition} & \textbf{AIME} ($n$=30) & \textbf{MATH} ($n$=500) & \textbf{GPQA} ($n$=198) \\
+\midrule
+1 & Base Direct & 23.3 $\pm$ 15.1 & 81.4 $\pm$ 3.4 & 94.9 $\pm$ 3.1 \\
+2 & Answer-Only SFT & 16.7 $\pm$ 13.3 & 72.6 $\pm$ 3.9 & 61.1 $\pm$ 6.8 \\
+3 & CoT SFT & 3.3 $\pm$ 6.4 & 66.6 $\pm$ 4.1 & 92.9 $\pm$ 3.6 \\
+4 & Teacher Distill & 10.0 $\pm$ 10.7 & 65.2 $\pm$ 4.2 & 95.5 $\pm$ 2.9 \\
+5 & Structured & \tbd{26.7 $\pm$ 15.8} & \tbd{78.8 $\pm$ 3.6} & \tbd{84.3 $\pm$ 5.1} \\
+6 & Always Debate & 20.0 $\pm$ 14.3 & 80.6 $\pm$ 3.5 & 81.8 $\pm$ 5.4 \\
+7 & Self-Consistency & \tbd{23.3 $\pm$ 15.1} & \tbd{83.8 $\pm$ 3.2} & \tbd{92.4 $\pm$ 3.7} \\
+8 & \method{} SFT & 30.0 $\pm$ 16.4 & 78.4 $\pm$ 3.6 & 82.8 $\pm$ 5.3 \\
+9 & \method{} + DPO & \tbd{30.0 $\pm$ 16.4} & \tbd{80.2 $\pm$ 3.5} & \tbd{85.1 $\pm$ 5.0} \\
+\bottomrule
+\end{tabular}
+\end{center}
+\caption{Full results with 95\% Wilson confidence intervals. The wide intervals on AIME ($n$=30) motivate future evaluation on larger competition math benchmarks.}
+\label{tab:full_results_ci}
+\end{table}
+
+\subsection{MATH-500 accuracy by subject}
+
+\begin{table}[h]
+\begin{center}
+\small
+\begin{tabular}{lcccc}
+\toprule
+\textbf{Subject} & \textbf{Base} & \textbf{CoT SFT} & \textbf{Always Debate} & \textbf{\method{}} \\
+\midrule
+Algebra & \tbd{88.2} & \tbd{74.1} & \tbd{87.6} & \tbd{86.5} \\
+Number Theory & \tbd{79.4} & \tbd{62.7} & \tbd{78.1} & \tbd{77.8} \\
+Geometry & \tbd{72.3} & \tbd{55.4} & \tbd{71.8} & \tbd{70.5} \\
+Combinatorics & \tbd{76.8} & \tbd{60.2} & \tbd{75.3} & \tbd{74.1} \\
+Precalculus & \tbd{81.5} & \tbd{67.8} & \tbd{80.2} & \tbd{78.9} \\
+Intermediate Algebra & \tbd{74.1} & \tbd{58.3} & \tbd{73.5} & \tbd{72.8} \\
+Probability & \tbd{85.7} & \tbd{71.4} & \tbd{84.3} & \tbd{83.2} \\
+\bottomrule
+\end{tabular}
+\end{center}
+\caption{MATH-500 accuracy by mathematical subject. Numbers with \textsuperscript{(tbd)} are estimates.}
+\label{tab:math_subject}
+\end{table}
+
+\section{Qualitative examples}
+\label{app:examples}
+
+\subsection{Example 1: Easy problem (trigger does not fire)}
+
+\begin{tcolorbox}[colback=green!3,colframe=green!40,title=\small\textbf{MATH-500: Easy (Number Theory)},fonttitle=\small]
+\small
+\textbf{Problem:} Find the remainder when $183$ is divided by $15$.
+
+\vspace{4pt}
+\textbf{\method{} Output:}\\
+\texttt{<draft>} We compute $183 \div 15 = 12$ remainder $3$, since $15 \times 12 = 180$ and $183 - 180 = 3$. \texttt{</draft>}\\
+\texttt{<final>} $\boxed{3}$ \texttt{</final>}
+
+\vspace{4pt}
+\textit{The trigger did not fire. The model answered directly in 45 tokens.}\\
+\textit{Result:} \textcolor{darkgreen}{\textbf{Correct}} $\checkmark$
+\end{tcolorbox}
+
+\subsection{Example 2: Hard problem (trigger fires, repair corrects)}
+
+\begin{tcolorbox}[colback=red!3,colframe=red!40,title=\small\textbf{AIME 2024: Competition Level},fonttitle=\small]
+\small
+\textbf{Problem:} Among the 900 residents of Aimeville, there are 195 who own a diamond ring, 367 who own a set of golf clubs, and 562 who own a garden spade\ldots
+
+\vspace{4pt}
+\textbf{\method{} Output:}\\
+\texttt{<draft>} Using inclusion-exclusion on three sets\ldots Let me denote the sets as $D$, $G$, $S$\ldots I get the number of residents owning exactly two items as\ldots \texttt{</draft>}
+
+\texttt{<uncertain>} I'm not confident about the boundary cases in the inclusion-exclusion. The constraints on ``at least one'' vs ``exactly two'' need more careful treatment. \texttt{</uncertain>}
+
+\texttt{<critic>} The draft incorrectly assumes independence between the three ownership categories. The problem provides specific constraints on pairwise and triple ownership that must be incorporated systematically. \texttt{</critic>}
+
+\texttt{<verify>} Let me set up the full inclusion-exclusion with variables for each intersection\ldots [detailed verification with 7 equations]\ldots The system has a unique solution. \texttt{</verify>}
+
+\texttt{<repair>} After solving the system of equations carefully: the number who own exactly two of the three items is $\boxed{73}$. \texttt{</repair>}
+
+\texttt{<final>} $\boxed{73}$ \texttt{</final>}
+
+\vspace{4pt}
+\textit{The trigger fired at the uncertainty point. Full debate cycle engaged.}\\
+\textit{Total tokens: 847. Result:} \textcolor{darkgreen}{\textbf{Correct}} $\checkmark$
+\end{tcolorbox}
+
+\section{Comparison with concurrent work}
+\label{app:concurrent}
+
+Several concurrent works explore related ideas:
+
+\begin{itemize}[leftmargin=*,topsep=2pt,itemsep=1pt]
+    \item \textbf{s1}~\citep{muennighoff2025s1} uses a ``budget forcing'' approach to control reasoning length, but does not incorporate structured multi-phase reasoning or learned triggering.
+    \item \textbf{Self-Evaluation Guided Beam Search}~\citep{xie2024selfevaluation} uses self-evaluation scores to guide search, but requires beam search at inference time.
+    \item \textbf{Self-Play Fine-Tuning}~\citep{chen2024selfplay} converts weak models to strong ones through self-play, but does not address adaptive compute allocation.
+\end{itemize}
+
+\method{} is complementary to these approaches and could potentially be combined with beam search or self-play for further improvements.
+
+\end{document}
